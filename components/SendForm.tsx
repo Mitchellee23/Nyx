@@ -140,6 +140,67 @@ function parseAssetKey(key: string): { assetCode: string; assetIssuer?: string }
   };
 }
 
+/** Pure validation shared by restore, review and confirmation. */
+function getFieldErrors({
+  amount,
+  assetKey,
+  balances,
+  destination,
+  federated,
+  federation,
+  federationMemo,
+  memo,
+  spendable,
+}: {
+  amount: string;
+  assetKey: string;
+  balances: Parameters<typeof hasDraftAssetTrustline>[2];
+  destination: string;
+  federated: boolean;
+  federation: FederationState;
+  federationMemo: string | undefined;
+  memo: string;
+  spendable: string;
+}): Record<string, string> {
+  const errs: Record<string, string> = {};
+  if (federated) {
+    // A federated destination is only usable once resolved, confirmed
+    // by the user, and still fresh. Never fall back to a raw reading.
+    if (federation.status === "resolving") {
+      errs.destination = "Wait for the federation lookup to finish.";
+    } else if (federation.status === "error") {
+      errs.destination = federation.message;
+    } else if (federation.status !== "resolved") {
+      errs.destination =
+        "Enter a federated address as name*domain, or a G… account address.";
+    } else if (!federation.confirmed) {
+      errs.destination =
+        "Confirm the resolved account below before reviewing the payment.";
+    }
+    // An expired-but-confirmed resolution is not blocked here: both
+    // entering review and confirming re-resolve and compare first.
+  } else if (!isValidAddress(destination)) {
+    errs.destination =
+      "Enter a valid Stellar account address (starts with G, 56 characters), or a federated name*domain address.";
+  }
+
+  const { assetCode, assetIssuer } = parseAssetKey(assetKey);
+  if (!hasDraftAssetTrustline(assetCode, assetIssuer, balances)) {
+    errs.asset =
+      "Selected asset no longer has a trustline or balance on this account. Choose another asset or add the trustline first.";
+  }
+
+  if (!isValidAmount(amount)) {
+    errs.amount = "Enter a positive amount with at most 7 decimal places.";
+  } else if (!isAmountWithinBalance(amount, spendable)) {
+    errs.amount = `Amount exceeds your spendable balance (${spendable} after reserves).`;
+  }
+  if (!federationMemo && memo && !isValidMemo(memo)) {
+    errs.memo = "Memo must be at most 28 bytes.";
+  }
+  return errs;
+}
+
 /**
  * Send flow modelled as an explicit state machine:
  * editing -> reviewing -> submitting -> confirmed | failed.
@@ -222,7 +283,8 @@ export function SendForm() {
   const feeRequest = useRef(0);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [lastRefresh, setLastRefresh] = useState(0);
+  const lastRefreshRef = useRef(0);
+  const lastRefreshedHashRef = useRef<string | null>(null);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [showAddressBook, setShowAddressBook] = useState(false);
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
@@ -679,56 +741,21 @@ export function SendForm() {
     return true;
   };
 
-  const validateFields = useCallback((): boolean => {
-    const errs: Record<string, string> = {};
-    if (federated) {
-      // A federated destination is only usable once resolved, confirmed
-      // by the user, and still fresh. Never fall back to a raw reading.
-      if (federation.status === "resolving") {
-        errs.destination = "Wait for the federation lookup to finish.";
-      } else if (federation.status === "error") {
-        errs.destination = federation.message;
-      } else if (federation.status !== "resolved") {
-        errs.destination =
-          "Enter a federated address as name*domain, or a G… account address.";
-      } else if (!federation.confirmed) {
-        errs.destination =
-          "Confirm the resolved account below before reviewing the payment.";
-      }
-      // An expired-but-confirmed resolution is not blocked here: both
-      // entering review and confirming re-resolve and compare first.
-    } else if (!isValidAddress(destination)) {
-      errs.destination =
-        "Enter a valid Stellar account address (starts with G, 56 characters), or a federated name*domain address.";
-    }
-
-    const { assetCode, assetIssuer } = parseAssetKey(assetKey);
-    if (!hasDraftAssetTrustline(assetCode, assetIssuer, balances)) {
-      errs.asset =
-        "Selected asset no longer has a trustline or balance on this account. Choose another asset or add the trustline first.";
-    }
-
-    if (!isValidAmount(amount)) {
-      errs.amount = "Enter a positive amount with at most 7 decimal places.";
-    } else if (!isAmountWithinBalance(amount, spendable)) {
-      errs.amount = `Amount exceeds your spendable balance (${spendable} after reserves).`;
-    }
-    if (!federationMemo && memo && !isValidMemo(memo)) {
-      errs.memo = "Memo must be at most 28 bytes.";
-    }
+  const validateFields = (): boolean => {
+    const errs = getFieldErrors({
+      amount,
+      assetKey,
+      balances,
+      destination,
+      federated,
+      federation,
+      federationMemo,
+      memo,
+      spendable,
+    });
     setFieldErrors(errs);
     return Object.keys(errs).length === 0;
-  }, [
-    amount,
-    assetKey,
-    balances,
-    destination,
-    federated,
-    federation,
-    federationMemo,
-    memo,
-    spendable,
-  ]);
+  };
 
   // On restore, automatically re-run validation and read-only account/asset
   // checks before enabling review.
@@ -739,7 +766,19 @@ export function SendForm() {
     setRevalidating(true);
     setRevalidationReady(false);
 
-    const fieldsOk = validateFields();
+    const errs = getFieldErrors({
+      amount,
+      assetKey,
+      balances,
+      destination,
+      federated,
+      federation,
+      federationMemo,
+      memo,
+      spendable,
+    });
+    setFieldErrors(errs);
+    const fieldsOk = Object.keys(errs).length === 0;
     const trimmed = destination.trim();
     const shouldCheckAccount = !isFederatedAddress(trimmed) && isValidAddress(trimmed);
 
@@ -761,7 +800,32 @@ export function SendForm() {
       setRevalidating(false);
       setNeedsRevalidation(false);
     });
-  }, [needsRevalidation, status, account, destination, validateFields]);
+  }, [
+    needsRevalidation,
+    status,
+    account,
+    destination,
+    amount,
+    assetKey,
+    balances,
+    federated,
+    federation,
+    federationMemo,
+    memo,
+    spendable,
+  ]);
+
+  // Refresh after a successful submission, outside render. Mark each hash
+  // once so provider updates cannot trigger another request for the same send.
+  useEffect(() => {
+    if (!txHash || phase !== "confirmed" || lastRefreshedHashRef.current === txHash) return;
+    lastRefreshedHashRef.current = txHash;
+    const now = Date.now();
+    if (now - lastRefreshRef.current > MIN_REFRESH_INTERVAL_MS) {
+      lastRefreshRef.current = now;
+      void refresh();
+    }
+  }, [txHash, phase, refresh]);
 
   // Persist non-secret draft fields while editing.
   useEffect(() => {
@@ -999,11 +1063,6 @@ export function SendForm() {
       setDraftNotice(null);
       setTxHash(hash);
       dispatchPhase({ type: "SUBMIT_SUCCEEDED" });
-      // Rate-limited balance refresh (never faster than 10s).
-      if (Date.now() - lastRefresh > MIN_REFRESH_INTERVAL_MS) {
-        setLastRefresh(Date.now());
-        void refresh();
-      }
     } catch (e) {
       console.error(friendlyErrorMessage(e));
       // A sequence conflict means the account changed under this form (another
